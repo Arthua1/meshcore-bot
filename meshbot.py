@@ -51,7 +51,6 @@ CONFIG = {
         "set_default_scope": True,
         "max_payload_bytes": 120,
     },
-    "reply_interval": 2.0,
     "dedup_ttl": 300.0,
     "keep_alive_interval": 60.0,
     "show_signal": True,
@@ -103,6 +102,7 @@ CONFIG = {
     },
     "triggers": {
         "basic": {"test", "t", "ping"},
+        "path": {"path", "p"},
         "weather_now": {"pogoda", "weather"},
         "weather_tomorrow": {"prognoza", "weather_tomorrow"},
         "solar": {"solar", "warunki", "propa", "dx"},
@@ -150,7 +150,7 @@ LANG_MAP = {
         "tomorrow": "Jutro",
         "wx_err": "WX ERR",
         "help_text": (
-            "CMD: test/t/ping, pogoda, prognoza, solar/warunki, "
+            "CMD: test/t/ping, path/p, pogoda, prognoza, solar/warunki, "
             "infobot, iss, iss_przelot"
         ),
         "solar_day": "Dzien",
@@ -165,12 +165,14 @@ LANG_MAP = {
         "iss_pos_err": "ISS ERR: obliczenie pozycji",
         "iss_pass_err": "ISS ERR: obliczenie przelotu",
         "iss_no_pass": "ISS: brak przelotu >={threshold:.0f}deg w {hours}h",
+        "path_direct": "bezposrednio",
+        "path_unknown": "sciezka nieznana",
     },
     "en": {
         "tomorrow": "Tomorrow",
         "wx_err": "WX ERR",
         "help_text": (
-            "CMD: test/t/ping, weather, weather_tomorrow, solar, "
+            "CMD: test/t/ping, path/p, weather, weather_tomorrow, solar, "
             "infobot, iss, iss_pass"
         ),
         "solar_day": "Day",
@@ -185,6 +187,8 @@ LANG_MAP = {
         "iss_pos_err": "ISS ERR: position calculation",
         "iss_pass_err": "ISS ERR: pass calculation",
         "iss_no_pass": "ISS: no pass >={threshold:.0f}deg in {hours}h",
+        "path_direct": "direct",
+        "path_unknown": "path unknown",
     },
 }
 
@@ -726,21 +730,16 @@ class ISSModule:
 
 class BotLogic:
     def __init__(self) -> None:
-        self.last_reply: dict[str, float] = {}
         self.seen: dict[str, float] = {}
 
-    def should_process(self, sender: str, signature: str) -> bool:
+    def should_process(self, signature: str) -> bool:
         now = time.monotonic()
         ttl = float(CONFIG["dedup_ttl"])
         self.seen = {key: value for key, value in self.seen.items() if now - value < ttl}
         if signature in self.seen:
             return False
         self.seen[signature] = now
-        last = self.last_reply.get(sender)
-        return last is None or now - last >= float(CONFIG["reply_interval"])
-
-    def mark_replied(self, sender: str) -> None:
-        self.last_reply[sender] = time.monotonic()
+        return True
 
 
 class MeshBot:
@@ -853,7 +852,7 @@ class MeshBot:
         Hop hashes are public key prefixes, so contacts are loaded to show
         repeater names next to them.
         """
-        if not CONFIG.get("show_signal") or not CONFIG.get("show_path"):
+        if not CONFIG.get("show_path"):
             return
         set_decrypt = getattr(self.meshcore, "set_decrypt_channel_logs", None)
         if set_decrypt is None:
@@ -995,7 +994,7 @@ class MeshBot:
             )
             if result.type == EventType.ERROR:
                 raise RuntimeError(f"Watchdog error: {result.payload}")
-            if CONFIG.get("show_signal") and CONFIG.get("show_path"):
+            if CONFIG.get("show_path"):
                 await asyncio.to_thread(self._save_nodes)
                 try:
                     await asyncio.wait_for(
@@ -1115,11 +1114,20 @@ class MeshBot:
         snr = msg.get("SNR")
         if path_len == 0 and isinstance(snr, (int, float)):
             parts.append(f"SNR={snr:g}dB")
-        if CONFIG.get("show_path"):
-            path_info = self._path_info(msg)
-            if path_info:
-                parts.append(path_info)
         return " ".join(parts)
+
+    def _path_reply(self, sender: str, msg: dict[str, Any]) -> str:
+        if not CONFIG.get("show_path"):
+            return "ACK Path disabled"
+        path_len = msg.get("path_len")
+        if not isinstance(path_len, int) or not 0 <= path_len < 255:
+            return f"ACK - {sender} - {L('path_unknown')}"
+        if path_len == 0:
+            snr = msg.get("SNR")
+            snr_text = f" SNR={snr:g}dB" if isinstance(snr, (int, float)) else ""
+            return f"ACK - {sender} - hops=0 {L('path_direct')}{snr_text}"
+        path_info = self._path_info(msg) or L("path_unknown")
+        return f"ACK - {sender} - hops={path_len} {path_info}"
 
     async def _process_message(self, event: Any) -> None:
         msg = event.payload or {}
@@ -1137,13 +1145,12 @@ class MeshBot:
             return
 
         signature = self._message_signature(msg, sender, clean_text)
-        if not self.logic.should_process(sender, signature):
+        if not self.logic.should_process(signature):
             return
 
         logger.info("Trigger %s from %s: %s", trigger, sender, clean_text)
         reply = await self._build_reply(trigger, sender, msg)
-        if await self._send_reply(reply):
-            self.logic.mark_replied(sender)
+        await self._send_reply(reply)
 
     async def _build_reply(self, trigger: str, sender: str, msg: dict[str, Any]) -> str:
         if trigger == "weather_now":
@@ -1185,6 +1192,9 @@ class MeshBot:
 
         if trigger == "help":
             return L("help_text")
+
+        if trigger == "path":
+            return self._path_reply(sender, msg)
 
         local_time = datetime.now(ZoneInfo(CONFIG["location"]["timezone"]))
         reply = f"ACK - {sender} - {local_time:%H:%M}"
