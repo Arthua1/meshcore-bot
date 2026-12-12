@@ -16,6 +16,7 @@ The bot listens on a configurable MeshCore group channel and provides local weat
 - Local ISS position and pass calculations using SGP4
 - Periodic TLE updates from CelesTrak with local fallback cache
 - Hop count of the received message in the `ping` reply
+- Path of the received message with repeater hash prefixes and names
 - Short-term caching of HamQSL and Open-Meteo responses
 - Optional `config.json` override file, so local settings survive `git pull`
 - Message queue and serialized replies
@@ -27,7 +28,7 @@ The bot listens on a configurable MeshCore group channel and provides local weat
 
 ## Commands
 
-- `test`, `ping` — reply with an ACK, sender name, local time, and hop count
+- `test`, `t`, `ping` — reply with an ACK, sender name, local time, hop count, and path
 - `pogoda`, `weather` — current local weather reading
 - `prognoza`, `weather_tomorrow` — next-day weather forecast
 - `solar`, `warunki`, `propa`, `dx` — solar indices and band conditions
@@ -39,7 +40,7 @@ The bot listens on a configurable MeshCore group channel and provides local weat
 Example replies:
 
 ```text
-ACK - SP4ABC - 18:42 - hops=2
+ACK - SP4ABC - 18:42 - hops=2 path=a1(SP4IM Re)>7f(Wysoki K)
 ACK - SP4XYZ - 18:43 - hops=0 SNR=9.5dB
 ACK SFI=145 K=2 [Dzien] 80-40:P 20:G 15:G 10:F
 ACK ISS 48.2N 21.7E h=421km
@@ -59,7 +60,7 @@ The time range returned by `iss_przelot`, `iss_pass`, or `iss_lacznosc` is the p
 Python dependencies are pinned in `requirements.txt`:
 
 ```text
-meshcore==2.3.17
+meshcore==2.3.24
 skyfield==1.55
 sgp4==2.27
 ```
@@ -140,6 +141,15 @@ The location is used for weather forecasts, day/night propagation selection, and
 ```
 
 Adds the hop count to the `test`/`ping` reply. The SNR is added only for messages heard directly (`hops=0`): for messages relayed by repeaters the companion reports only the SNR of the last hop, which describes the link between the bot and its nearest repeater rather than the sender.
+
+```python
+"show_path": True,
+"path_name_max_chars": 8,
+```
+
+Adds the path of the received message to the `test`/`t`/`ping` reply, for example `path=a1(SP4IM Re)>7f(Wysoki K)`. Each hop is the public key prefix (1-3 bytes, depending on the sender's path hash mode) of a repeater that relayed the message, from the sender towards the bot. The name comes from the companion's contact list and is cut to `path_name_max_chars` characters; a hop without a matching contact is shown as the bare prefix, and a prefix matching several repeaters as `prefix(?)`.
+
+The companion reports only the hop count for channel messages, so at startup the bot reads the channel secret and enables channel log decryption in the `meshcore` library, which matches each message with the raw RX log entry of the same packet. If no matching entry is found, or the logged copy came over a different number of hops, only the hop count is shown. Repeaters appear by name only if the companion has them as contacts. Long paths are cut by the reply size limit.
 
 ### Language
 

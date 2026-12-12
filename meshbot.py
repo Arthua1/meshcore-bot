@@ -55,6 +55,8 @@ CONFIG = {
     "dedup_ttl": 300.0,
     "keep_alive_interval": 60.0,
     "show_signal": True,
+    "show_path": True,
+    "path_name_max_chars": 8,
     "command_timeout": 12.0,
     "message_queue_size": 100,
     "location": {
@@ -98,7 +100,7 @@ CONFIG = {
         "pass_cache_seconds": 15 * 60,
     },
     "triggers": {
-        "basic": {"test", "ping"},
+        "basic": {"test", "t", "ping"},
         "weather_now": {"pogoda", "weather"},
         "weather_tomorrow": {"prognoza", "weather_tomorrow"},
         "solar": {"solar", "warunki", "propa", "dx"},
@@ -146,7 +148,7 @@ LANG_MAP = {
         "tomorrow": "Jutro",
         "wx_err": "WX ERR",
         "help_text": (
-            "CMD: test/ping, pogoda, prognoza, solar/warunki, "
+            "CMD: test/t/ping, pogoda, prognoza, solar/warunki, "
             "infobot, iss, iss_przelot"
         ),
         "solar_day": "Dzien",
@@ -166,7 +168,7 @@ LANG_MAP = {
         "tomorrow": "Tomorrow",
         "wx_err": "WX ERR",
         "help_text": (
-            "CMD: test/ping, weather, weather_tomorrow, solar, "
+            "CMD: test/t/ping, weather, weather_tomorrow, solar, "
             "infobot, iss, iss_pass"
         ),
         "solar_day": "Day",
@@ -208,7 +210,7 @@ def fetch_bytes(url: str, timeout: float, accept: str) -> tuple[bytes, Any]:
     request = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "MeshCoreBot/6.1 SP4IM",
+            "User-Agent": "MeshCoreBot/6.2 SP4IM",
             "Accept": accept,
         },
     )
@@ -759,7 +761,7 @@ class MeshBot:
         }
 
     async def start(self) -> None:
-        logger.info("MeshCore Bot v6.1 starting")
+        logger.info("MeshCore Bot v6.2 starting")
         try:
             self.meshcore = await MeshCore.create_serial(
                 CONFIG["serial_port"],
@@ -775,6 +777,7 @@ class MeshBot:
             logger.info("Connected as %s", self.own_name or "?")
             self.meshcore.subscribe(EventType.DISCONNECTED, self._on_disconnect)
             await self._configure_scope()
+            await self._configure_path_lookup()
             await self._discard_pending_messages()
             self.meshcore.subscribe(
                 EventType.CHANNEL_MSG_RECV,
@@ -835,6 +838,45 @@ class MeshBot:
         except Exception:
             logger.exception("Default scope configuration failed")
 
+    async def _configure_path_lookup(self) -> None:
+        """Prepare path reporting for received channel messages.
+
+        A channel message frame from the companion carries only the hop
+        count. The library can add the path itself by matching the message
+        with the raw RX log entry of the same packet, which requires the
+        channel secret (read with get_channel) and channel log decryption.
+        Hop hashes are public key prefixes, so contacts are loaded to show
+        repeater names next to them.
+        """
+        if not CONFIG.get("show_signal") or not CONFIG.get("show_path"):
+            return
+        set_decrypt = getattr(self.meshcore, "set_decrypt_channel_logs", None)
+        if set_decrypt is None:
+            logger.warning("Path lookup not supported by installed meshcore")
+            return
+        timeout = float(CONFIG["command_timeout"])
+        try:
+            result = await asyncio.wait_for(
+                self.meshcore.commands.get_channel(int(CONFIG["channel"]["index"])),
+                timeout=timeout,
+            )
+            if result.type == EventType.ERROR:
+                logger.warning("Channel info failed, path lookup off: %s", result.payload)
+                return
+            set_decrypt(True)
+        except Exception:
+            logger.exception("Channel info failed, path lookup off")
+            return
+        try:
+            self.meshcore.auto_update_contacts = True
+            await asyncio.wait_for(self.meshcore.ensure_contacts(), timeout=timeout)
+            logger.info(
+                "Path lookup enabled, %d contact(s) loaded",
+                len(self.meshcore.contacts or {}),
+            )
+        except Exception:
+            logger.exception("Contact list fetch failed; path shown without names")
+
     async def _discard_pending_messages(self) -> None:
         """Drop messages queued on the companion while the bot was offline.
 
@@ -893,6 +935,14 @@ class MeshBot:
             )
             if result.type == EventType.ERROR:
                 raise RuntimeError(f"Watchdog error: {result.payload}")
+            if CONFIG.get("show_signal") and CONFIG.get("show_path"):
+                try:
+                    await asyncio.wait_for(
+                        self.meshcore.ensure_contacts(follow=True),
+                        timeout=float(CONFIG["command_timeout"]),
+                    )
+                except Exception:
+                    logger.warning("Contact list refresh failed", exc_info=True)
 
     async def _iss_refresh_loop(self) -> None:
         while True:
@@ -945,8 +995,46 @@ class MeshBot:
         first_word = first_word.rstrip(".,?!:;")
         return self.trigger_map.get(first_word)
 
-    @staticmethod
-    def _signal_info(msg: dict[str, Any]) -> str:
+    def _hop_label(self, prefix: str) -> str:
+        """Return the hop hash with the matching repeater name, if known."""
+        contacts = (self.meshcore.contacts if self.meshcore else None) or {}
+        matches = [
+            contact
+            for contact in contacts.values()
+            if str(contact.get("public_key", "")).lower().startswith(prefix)
+        ]
+        # Only repeaters and room servers relay packets; prefer them when a
+        # short (1-byte) hash also matches companions.
+        relays = [c for c in matches if c.get("type") in (2, 3)]
+        candidates = relays or matches
+        if len(candidates) != 1:
+            return prefix if not candidates else f"{prefix}(?)"
+        name = " ".join(str(candidates[0].get("adv_name") or "").split())
+        max_chars = int(CONFIG.get("path_name_max_chars", 8))
+        if not name or max_chars <= 0:
+            return prefix
+        return f"{prefix}({name[:max_chars]})"
+
+    def _path_info(self, msg: dict[str, Any]) -> str:
+        path = msg.get("path")
+        path_len = msg.get("path_len")
+        mode = msg.get("path_hash_mode")
+        if not path or not isinstance(path, str):
+            return ""
+        if not isinstance(path_len, int) or not isinstance(mode, int):
+            return ""
+        if not 0 < path_len < 64 or not 0 <= mode <= 2:
+            return ""
+        width = (mode + 1) * 2
+        # The library takes the path from the newest logged copy of the
+        # packet; skip it unless it matches the copy the companion delivered.
+        if len(path) != path_len * width:
+            logger.debug("Path %s does not match %d hop(s)", path, path_len)
+            return ""
+        hops = [path[i:i + width].lower() for i in range(0, len(path), width)]
+        return "path=" + ">".join(self._hop_label(hop) for hop in hops)
+
+    def _signal_info(self, msg: dict[str, Any]) -> str:
         path_len = msg.get("path_len")
         if not isinstance(path_len, int) or not 0 <= path_len < 255:
             return ""
@@ -956,6 +1044,10 @@ class MeshBot:
         snr = msg.get("SNR")
         if path_len == 0 and isinstance(snr, (int, float)):
             parts.append(f"SNR={snr:g}dB")
+        if CONFIG.get("show_path"):
+            path_info = self._path_info(msg)
+            if path_info:
+                parts.append(path_info)
         return " ".join(parts)
 
     async def _process_message(self, event: Any) -> None:
