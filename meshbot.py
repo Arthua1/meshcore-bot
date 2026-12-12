@@ -6,7 +6,9 @@ License: MIT
 """
 
 import asyncio
+import difflib
 import hashlib
+import io
 import json
 import logging
 import math
@@ -15,8 +17,10 @@ import signal
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -85,6 +89,19 @@ CONFIG = {
         "timeout": 8.0,
         "cache_seconds": 30 * 60,
     },
+    "places": {
+        "enabled": True,
+        "country": "PL",
+        "geonames_url": "https://download.geonames.org/export/dump/{country}.zip",
+        "file": "/var/lib/meshcore-bot/places_{country}.tsv",
+        "refresh_days": 30,
+        "download_timeout": 60.0,
+        "fuzzy_cutoff": 0.8,
+        "ascii_names": True,
+        "geocoding_url": "https://geocoding-api.open-meteo.com/v1/search",
+        "timeout": 8.0,
+        "current_cache_seconds": 600,
+    },
     "iss": {
         "enabled": True,
         "tle_url": (
@@ -150,7 +167,7 @@ LANG_MAP = {
         "tomorrow": "Jutro",
         "wx_err": "WX ERR",
         "help_text": (
-            "CMD: test/t/ping, path/p, pogoda, prognoza, solar/warunki, "
+            "CMD: test/t/ping, path/p, pogoda [miasto], prognoza [miasto], solar/warunki, "
             "infobot, iss, iss_przelot"
         ),
         "solar_day": "Dzien",
@@ -166,13 +183,16 @@ LANG_MAP = {
         "iss_pass_err": "ISS ERR: obliczenie przelotu",
         "iss_no_pass": "ISS: brak przelotu >={threshold:.0f}deg w {hours}h",
         "path_direct": "bezposrednio",
+        "place_unknown": "ERR: nie znam miejscowosci \"{name}\"",
+        "region_unknown": "ERR: nie znam wojewodztwa \"{name}\"",
+        "place_err": "ERR: wyszukiwanie miejscowosci",
         "path_unknown": "sciezka nieznana",
     },
     "en": {
         "tomorrow": "Tomorrow",
         "wx_err": "WX ERR",
         "help_text": (
-            "CMD: test/t/ping, path/p, weather, weather_tomorrow, solar, "
+            "CMD: test/t/ping, path/p, weather [city], weather_tomorrow [city], solar, "
             "infobot, iss, iss_pass"
         ),
         "solar_day": "Day",
@@ -188,6 +208,9 @@ LANG_MAP = {
         "iss_pass_err": "ISS ERR: pass calculation",
         "iss_no_pass": "ISS: no pass >={threshold:.0f}deg in {hours}h",
         "path_direct": "direct",
+        "place_unknown": "ERR: unknown place \"{name}\"",
+        "region_unknown": "ERR: unknown province \"{name}\"",
+        "place_err": "ERR: place lookup failed",
         "path_unknown": "path unknown",
     },
 }
@@ -483,10 +506,359 @@ class WXForecast:
             if precipitation is not None:
                 parts.append(f"{float(precipitation):g}mm")
             result = " ".join(parts)
-            cls._cache = {key: (time.monotonic(), result)}
+            if len(cls._cache) > 200:
+                cls._cache.clear()
+            cls._cache[key] = (time.monotonic(), result)
             return result
         except Exception:
             logger.exception("Forecast fetch failed")
+            return L("wx_err")
+
+
+WMO_CODES = {"pl": WXForecast.WMO_PL, "en": WXForecast.WMO_EN}
+
+
+def normalize_name(text: str) -> str:
+    """Lower case, no diacritics (also l for the Polish l with stroke),
+    hyphens as spaces, single spaces."""
+    text = text.replace("ł", "l").replace("Ł", "L")
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.casefold().replace("-", " ").replace("_", " ")
+    text = "".join(ch if ch.isalnum() or ch == " " else " " for ch in text)
+    return " ".join(text.split())
+
+
+class PlacesModule:
+    """Resolve a place name typed on the mesh to coordinates.
+
+    The GeoNames list of populated places of one country is downloaded once
+    and refreshed periodically. Names are compared without case and
+    diacritics: an exact name wins, then a name starting with the text, then
+    the closest name by similarity (typos). The largest place wins among
+    equally good matches. "Name, province" narrows the search to one
+    first-level division. Without the local list the Open-Meteo geocoding
+    API is used, which handles prefixes but not typos.
+    """
+
+    # GeoNames admin1 codes of Polish voivodeships.
+    ADMIN1_PL = {
+        "72": "dolnoslaskie", "73": "kujawsko pomorskie", "74": "lodzkie",
+        "75": "lubelskie", "76": "lubuskie", "77": "malopolskie",
+        "78": "mazowieckie", "79": "opolskie", "80": "podkarpackie",
+        "81": "podlaskie", "82": "pomorskie", "83": "slaskie",
+        "84": "swietokrzyskie", "85": "warminsko mazurskie",
+        "86": "wielkopolskie", "87": "zachodniopomorskie",
+    }
+    # Region names people use instead of the voivodeship name.
+    ADMIN1_ALIASES_PL = {
+        "dolny slask": "72", "kujawy": "73", "lubelszczyzna": "75",
+        "malopolska": "77", "mazowsze": "78", "opolszczyzna": "79",
+        "podkarpacie": "80", "podlasie": "81", "pomorze": "82", "slask": "83",
+        "warmia": "85", "mazury": "85", "wielkopolska": "86",
+        "pomorze zachodnie": "87",
+    }
+    SKIP_CODES = {"PPLH", "PPLQ", "PPLW", "PPLCH"}
+
+    def __init__(self, config: dict[str, Any]):
+        self.config = config
+        self.country = str(config.get("country", "PL")).upper()
+        self.path = Path(str(config["file"]).format(country=self.country))
+        self.index: dict[str, list[tuple[str, str, float, float, int, str]]] = {}
+        self.keys_by_length: dict[int, list[str]] = {}
+        self._mtime: Optional[int] = None
+        self._lock = asyncio.Lock()
+        self._api_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
+
+    # ---- local list -------------------------------------------------------
+
+    def _download(self) -> None:
+        url = str(self.config["geonames_url"]).format(country=self.country)
+        body, _ = fetch_bytes(url, float(self.config["download_timeout"]), "*/*")
+        rows = []
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            with archive.open(f"{self.country}.txt") as handle:
+                for raw in io.TextIOWrapper(handle, encoding="utf-8"):
+                    cols = raw.rstrip("\n").split("\t")
+                    if len(cols) < 15 or cols[6] != "P" or cols[7] in self.SKIP_CODES:
+                        continue
+                    name, ascii_name = cols[1].strip(), cols[2].strip()
+                    if not name:
+                        continue
+                    rows.append("\t".join([
+                        name, ascii_name or name, cols[4], cols[5],
+                        cols[14] or "0", cols[10], cols[7],
+                    ]))
+        if len(rows) < 100:
+            raise ValueError(f"GeoNames {self.country}: only {len(rows)} places")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".places-", dir=str(self.path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(rows) + "\n")
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, self.path)
+        except Exception:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            raise
+        logger.info("Places list updated: %d places in %s", len(rows), self.country)
+
+    def _load(self) -> None:
+        stat = self.path.stat()
+        if self._mtime == stat.st_mtime_ns and self.index:
+            return
+        index: dict[str, list[tuple[str, str, float, float, int, str]]] = {}
+        with self.path.open("r", encoding="utf-8") as handle:
+            for raw in handle:
+                cols = raw.rstrip("\n").split("\t")
+                if len(cols) < 7:
+                    continue
+                try:
+                    entry = (
+                        cols[0], cols[1], float(cols[2]), float(cols[3]),
+                        int(cols[4] or 0), cols[5],
+                    )
+                except ValueError:
+                    continue
+                for key in {normalize_name(cols[0]), normalize_name(cols[1])}:
+                    if key:
+                        index.setdefault(key, []).append(entry)
+        by_length: dict[int, list[str]] = {}
+        for key in index:
+            by_length.setdefault(len(key), []).append(key)
+        self.index, self.keys_by_length = index, by_length
+        self._mtime = stat.st_mtime_ns
+        logger.info("Places list loaded: %d names", len(index))
+
+    async def refresh_if_needed(self) -> None:
+        async with self._lock:
+            try:
+                age = time.time() - self.path.stat().st_mtime
+            except FileNotFoundError:
+                age = None
+            if age is None or age > float(self.config["refresh_days"]) * 86400.0:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(self._download),
+                        timeout=float(self.config["download_timeout"]) + 60.0,
+                    )
+                except Exception:
+                    logger.exception("Places list download failed")
+            if self.path.exists():
+                try:
+                    await asyncio.to_thread(self._load)
+                except Exception:
+                    logger.exception("Places list load failed")
+
+    # ---- matching ---------------------------------------------------------
+
+    def _admin1_code(self, text: str) -> Optional[str]:
+        """Province code from a (partial, misspelt) voivodeship name."""
+        if self.country != "PL":
+            return None
+        query = normalize_name(text)
+        for prefix in ("wojewodztwo ", "woj "):
+            if query.startswith(prefix):
+                query = query[len(prefix):]
+        if len(query) < 3:
+            return None
+        if query in self.ADMIN1_ALIASES_PL:
+            return self.ADMIN1_ALIASES_PL[query]
+        names = self.ADMIN1_PL
+        exact = [code for code, name in names.items() if name == query]
+        if exact:
+            return exact[0]
+        starts = [code for code, name in names.items() if name.startswith(query)]
+        if len(starts) == 1:
+            return starts[0]
+        close = difflib.get_close_matches(query, list(names.values()), n=1, cutoff=0.75)
+        if close:
+            return next(code for code, name in names.items() if name == close[0])
+        return None
+
+    @staticmethod
+    def _split_query(text: str) -> tuple[str, str]:
+        name, _, region = text.partition(",")
+        return name.strip(), region.strip()
+
+    def _pick(self, entries, admin1: Optional[str]):
+        if admin1 is not None:
+            entries = [entry for entry in entries if entry[5] == admin1]
+        if not entries:
+            return None
+        return max(entries, key=lambda entry: entry[4])
+
+    def _match_local(self, query: str, admin1: Optional[str]):
+        key = normalize_name(query)
+        if not key:
+            return None
+        found = self._pick(self.index.get(key, []), admin1)
+        if found is not None:
+            return found
+        if len(key) >= 3:
+            entries = [
+                entry
+                for name, items in self.index.items()
+                if name.startswith(key)
+                for entry in items
+            ]
+            found = self._pick(entries, admin1)
+            if found is not None:
+                return found
+        if len(key) < 4:
+            return None
+        spread = max(2, len(key) // 4)
+        candidates = [
+            name
+            for length in range(len(key) - spread, len(key) + spread + 1)
+            for name in self.keys_by_length.get(length, [])
+        ]
+        cutoff = float(self.config.get("fuzzy_cutoff", 0.8))
+        close = difflib.get_close_matches(key, candidates, n=8, cutoff=cutoff)
+        if not close:
+            return None
+        scored = [
+            (difflib.SequenceMatcher(None, key, name).ratio(), name) for name in close
+        ]
+        best = max(score for score, _ in scored)
+        # Among nearly as close names, prefer the larger place.
+        entries = [
+            entry
+            for score, name in scored
+            if score >= best - 0.05
+            for entry in self.index[name]
+        ]
+        return self._pick(entries, admin1)
+
+    def _match_api(self, query: str, region: str) -> Optional[dict[str, Any]]:
+        key = f"{normalize_name(query)}|{normalize_name(region)}"
+        cached = self._api_cache.get(key)
+        if cached is not None and time.monotonic() - cached[0] < 24 * 3600:
+            return cached[1]
+        params = {
+            "name": query,
+            "count": 50,
+            "language": CONFIG.get("lang", "pl"),
+            "countryCode": self.country,
+            "format": "json",
+        }
+        url = f"{self.config['geocoding_url']}?{urlencode(params)}"
+        body, headers = fetch_bytes(url, float(self.config["timeout"]), "application/json")
+        data = json.loads(body.decode(headers.get_content_charset() or "utf-8"))
+        results = [
+            item
+            for item in data.get("results") or []
+            if str(item.get("feature_code", "")).startswith("PPL")
+        ]
+        if region:
+            code = self._admin1_code(region)
+            wanted = self.ADMIN1_PL.get(code or "", normalize_name(region))
+            results = [
+                item for item in results
+                if wanted in normalize_name(str(item.get("admin1", "")))
+            ]
+        result = None
+        if results:
+            best = max(results, key=lambda item: int(item.get("population") or 0))
+            result = {
+                "name": str(best.get("name", query)),
+                "lat": float(best["latitude"]),
+                "lon": float(best["longitude"]),
+            }
+        if len(self._api_cache) > 500:
+            self._api_cache.clear()
+        self._api_cache[key] = (time.monotonic(), result)
+        return result
+
+    def resolve(self, text: str) -> Optional[dict[str, Any]]:
+        """Return {"name", "lat", "lon"} or None if nothing matches.
+
+        Raises ValueError if the province after the comma is not known.
+        """
+        query, region = self._split_query(text)
+        if not normalize_name(query):
+            return None
+        admin1 = None
+        if region:
+            admin1 = self._admin1_code(region)
+            if admin1 is None and self.country == "PL":
+                raise ValueError(region)
+        if self.index:
+            entry = self._match_local(query, admin1)
+            if entry is None:
+                return None
+            ascii_names = bool(self.config.get("ascii_names", True))
+            return {
+                "name": entry[1] if ascii_names else entry[0],
+                "lat": entry[2],
+                "lon": entry[3],
+            }
+        result = self._match_api(query, region)
+        if result is not None and self.config.get("ascii_names", True):
+            name = unicodedata.normalize(
+                "NFKD", result["name"].replace("ł", "l").replace("Ł", "L")
+            )
+            result["name"] = "".join(c for c in name if not unicodedata.combining(c))
+        return result
+
+
+class WXCurrent:
+    _cache: dict[tuple[float, float, str], tuple[float, str]] = {}
+
+    @classmethod
+    def get_now(cls, lat: float, lon: float, lang: str) -> str:
+        key = (round(lat, 3), round(lon, 3), lang)
+        cached = cls._cache.get(key)
+        ttl = float(CONFIG["places"].get("current_cache_seconds", 600))
+        if cached is not None and time.monotonic() - cached[0] < ttl:
+            return cached[1]
+        params = {
+            "latitude": lat,
+            "longitude": lon,
+            "timezone": CONFIG["location"]["timezone"],
+            "current": ",".join([
+                "weather_code", "temperature_2m", "relative_humidity_2m",
+                "pressure_msl", "wind_speed_10m", "wind_direction_10m",
+                "wind_gusts_10m",
+            ]),
+        }
+        url = f"{CONFIG['forecast']['url']}?{urlencode(params)}"
+        try:
+            body, headers = fetch_bytes(
+                url, float(CONFIG["forecast"]["timeout"]), "application/json"
+            )
+            data = json.loads(body.decode(headers.get_content_charset() or "utf-8"))
+            now = data.get("current") or {}
+            parts = []
+            code = now.get("weather_code")
+            if code is not None:
+                parts.append(WMO_CODES.get(lang, WXForecast.WMO_PL).get(int(code), ""))
+            if now.get("temperature_2m") is not None:
+                parts.append(f"T={float(now['temperature_2m']):.1f}C")
+            if now.get("relative_humidity_2m") is not None:
+                parts.append(f"RH={round(float(now['relative_humidity_2m']))}%")
+            if now.get("pressure_msl") is not None:
+                parts.append(f"P={round(float(now['pressure_msl']))}hPa")
+            if now.get("wind_speed_10m") is not None:
+                wind = f"{L('wind')}={round(float(now['wind_speed_10m']))}km/h"
+                if now.get("wind_direction_10m") is not None:
+                    wind += f" {WeatherModule.degrees_to_cardinal(now['wind_direction_10m'])}"
+                parts.append(wind)
+            if now.get("wind_gusts_10m") is not None:
+                parts.append(f"{L('gust')}={round(float(now['wind_gusts_10m']))}km/h")
+            parts = [part for part in parts if part]
+            if not parts:
+                return L("wx_err")
+            result = " ".join(parts)
+            if len(cls._cache) > 200:
+                cls._cache.clear()
+            cls._cache[key] = (time.monotonic(), result)
+            return result
+        except Exception:
+            logger.exception("Current weather fetch failed")
             return L("wx_err")
 
 
@@ -747,6 +1119,7 @@ class MeshBot:
         self.logic = BotLogic()
         self.meshcore: Optional[MeshCore] = None
         self.iss = ISSModule(CONFIG["iss"], CONFIG["location"])
+        self.places = PlacesModule(CONFIG["places"])
         self.queue: asyncio.Queue[Any] = asyncio.Queue(
             maxsize=int(CONFIG["message_queue_size"])
         )
@@ -797,6 +1170,10 @@ class MeshBot:
             if CONFIG["iss"]["enabled"]:
                 self.tasks.append(
                     asyncio.create_task(self._iss_refresh_loop(), name="iss-refresh")
+                )
+            if CONFIG["places"]["enabled"]:
+                self.tasks.append(
+                    asyncio.create_task(self._places_refresh_loop(), name="places-refresh")
                 )
 
             logger.info(
@@ -1004,6 +1381,11 @@ class MeshBot:
                 except Exception:
                     logger.warning("Contact list refresh failed", exc_info=True)
 
+    async def _places_refresh_loop(self) -> None:
+        while True:
+            await self.places.refresh_if_needed()
+            await asyncio.sleep(6 * 3600)
+
     async def _iss_refresh_loop(self) -> None:
         while True:
             await self.iss.refresh_if_needed()
@@ -1149,10 +1531,61 @@ class MeshBot:
             return
 
         logger.info("Trigger %s from %s: %s", trigger, sender, clean_text)
-        reply = await self._build_reply(trigger, sender, msg)
+        reply = await self._build_reply(trigger, sender, msg, clean_text)
         await self._send_reply(reply)
 
-    async def _build_reply(self, trigger: str, sender: str, msg: dict[str, Any]) -> str:
+    @staticmethod
+    def _command_argument(text: str) -> str:
+        parts = text.split(maxsplit=1)
+        if len(parts) < 2:
+            return ""
+        argument = parts[1].strip(" .!?;:\"'")
+        return argument[:60]
+
+    async def _resolve_place(self, argument: str) -> tuple[Optional[dict[str, Any]], str]:
+        """Return (place, error reply)."""
+        if not CONFIG["places"]["enabled"]:
+            return None, "ACK Places disabled"
+        try:
+            place = await asyncio.to_thread(self.places.resolve, argument)
+        except ValueError as error:
+            return None, f"ACK {L('region_unknown').format(name=str(error)[:30])}"
+        except Exception:
+            logger.exception("Place lookup failed")
+            return None, f"ACK {L('place_err')}"
+        if place is None:
+            return None, f"ACK {L('place_unknown').format(name=argument[:30])}"
+        logger.info("Place %r resolved to %s (%.4f, %.4f)",
+                    argument, place["name"], place["lat"], place["lon"])
+        return place, ""
+
+    async def _build_reply(
+        self, trigger: str, sender: str, msg: dict[str, Any], text: str = ""
+    ) -> str:
+        argument = self._command_argument(text)
+
+        if trigger == "weather_now" and argument:
+            if not CONFIG["forecast"]["enabled"]:
+                return "ACK WX forecast disabled"
+            place, error = await self._resolve_place(argument)
+            if place is None:
+                return error
+            info = await asyncio.to_thread(
+                WXCurrent.get_now, place["lat"], place["lon"], CONFIG.get("lang", "pl")
+            )
+            return f"ACK {place['name'][:24]}: {info}"
+
+        if trigger == "weather_tomorrow" and argument:
+            if not CONFIG["forecast"]["enabled"]:
+                return "ACK WX forecast disabled"
+            place, error = await self._resolve_place(argument)
+            if place is None:
+                return error
+            info = await asyncio.to_thread(
+                WXForecast.get_tomorrow, place["lat"], place["lon"], CONFIG.get("lang", "pl")
+            )
+            return f"ACK {place['name'][:24]}: {info}"
+
         if trigger == "weather_now":
             if not CONFIG["weather"]["enabled"]:
                 return "ACK WX disabled"
