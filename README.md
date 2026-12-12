@@ -78,7 +78,7 @@ venv/bin/pip install --upgrade pip
 venv/bin/pip install -r requirements.txt
 ```
 
-Create a directory for the TLE cache:
+Create a directory for the TLE cache and the node names cache (`nodes.json`):
 
 ```bash
 sudo install -d -o meshcore -g meshcore -m 0750 /var/lib/meshcore-bot
@@ -140,11 +140,13 @@ The location is used for weather forecasts, day/night propagation selection, and
 "show_signal": True,
 ```
 
-Adds the hop count to the `test`/`ping` reply. The SNR is added only for messages heard directly (`hops=0`): for messages relayed by repeaters the companion reports only the SNR of the last hop, which describes the link between the bot and its nearest repeater rather than the sender.
+Adds the hop count to the `test`/`t`/`ping` reply. The SNR is added only for messages heard directly (`hops=0`): for messages relayed by repeaters the companion reports only the SNR of the last hop, which describes the link between the bot and its nearest repeater rather than the sender.
 
 ```python
 "show_path": True,
 "path_name_max_chars": 8,
+"nodes_file": "/var/lib/meshcore-bot/nodes.json",
+"nodes_max": 2000,
 ```
 
 Adds the path of the received message to the `test`/`t`/`ping` reply, for example `path=a1(SP4IM Re)>7f(Wysoki K)`. Each hop is the public key prefix (1-3 bytes, depending on the sender's path hash mode) of a repeater that relayed the message, from the sender towards the bot. The name comes from the companion's contact list or, for repeaters that are not contacts, from adverts the bot has heard on air, and is cut to `path_name_max_chars` characters. Names from heard adverts are kept in `nodes_file` (default `/var/lib/meshcore-bot/nodes.json`, up to `nodes_max` entries), so they survive restarts; repeaters advertise only every few hours, so a freshly started bot may show bare prefixes for a while. A hop with no known name is shown as the bare prefix, and a prefix matching several repeaters as `prefix(?)`.
