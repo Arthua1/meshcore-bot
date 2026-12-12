@@ -12,6 +12,7 @@ The bot listens on a configurable MeshCore group channel and provides local weat
 - UTF-8 byte-aware message limit for scoped channels
 - Local weather readings from a file
 - Next-day weather forecast from Open-Meteo
+- Weather and forecast for any town in Poland, tolerant of missing diacritics, incomplete names, and typos
 - Solar indices and band conditions from HamQSL
 - Local ISS position and pass calculations using SGP4
 - Periodic TLE updates from CelesTrak with local fallback cache
@@ -30,8 +31,8 @@ The bot listens on a configurable MeshCore group channel and provides local weat
 
 - `test`, `t`, `ping` — reply with an ACK, sender name, local time, and hop count
 - `path`, `p` — path of the message: hop count and the repeaters it passed through
-- `pogoda`, `weather` — current local weather reading
-- `prognoza`, `weather_tomorrow` — next-day weather forecast
+- `pogoda`, `weather` — current local weather reading; `pogoda <town>` — current conditions for that town (Open-Meteo)
+- `prognoza`, `weather_tomorrow` — next-day weather forecast; `prognoza <town>` — forecast for that town
 - `solar`, `warunki`, `propa`, `dx` — solar indices and band conditions
 - `infobot` — repository URL
 - `help`, `pomoc` — short command list
@@ -46,6 +47,8 @@ ACK - SP4ABC - hops=2 path=a1(SP4IM Re)>7f(Wysoki K)
 ACK - SP4XYZ - 18:43 - hops=0 SNR=9.5dB
 ACK SFI=145 K=2 [Dzien] 80-40:P 20:G 15:G 10:F
 ACK ISS 48.2N 21.7E h=421km
+ACK Lomza: Pochmurnie T=1.2C RH=87% P=1013hPa Wiatr=12km/h SW poryw=25km/h
+ACK Lomza: Jutro: Deszcz -2-3C WSW18km/h 1.5mm
 ACK ISS 21.07 18:32-18:39 PL max=42deg SW>NE TCA=18:35
 ```
 
@@ -57,7 +60,7 @@ The time range returned by `iss_przelot`, `iss_pass`, or `iss_lacznosc` is the p
 - Python 3.10 or newer
 - MeshCore companion radio with firmware supporting the required commands
 - Access to the radio serial port
-- Internet access for HamQSL, Open-Meteo, and periodic TLE updates
+- Internet access for HamQSL, Open-Meteo, periodic TLE updates, and the GeoNames list of towns
 
 Python dependencies are pinned in `requirements.txt`:
 
@@ -80,7 +83,7 @@ venv/bin/pip install --upgrade pip
 venv/bin/pip install -r requirements.txt
 ```
 
-Create a directory for the TLE cache and the node names cache (`nodes.json`):
+Create a directory for the TLE cache, the node names cache (`nodes.json`), and the list of towns:
 
 ```bash
 sudo install -d -o meshcore -g meshcore -m 0750 /var/lib/meshcore-bot
@@ -185,6 +188,33 @@ wind_gust=14
 ```
 
 Data older than `max_age_seconds` is reported as stale.
+
+### Weather for other towns
+
+```python
+"places": {
+    "enabled": True,
+    "country": "PL",
+    "file": "/var/lib/meshcore-bot/places_{country}.tsv",
+    "refresh_days": 30,
+    "fuzzy_cutoff": 0.8,
+    "ascii_names": True,
+},
+```
+
+`pogoda <town>` and `prognoza <town>` look the town up and reply with Open-Meteo data for it, starting with the name that was matched, so a wrong match is visible at once. Without a town the commands work as before (local weather file and the configured location). For other towns the current conditions come from the Open-Meteo model, not from a weather station.
+
+At startup, and then every `refresh_days`, the bot downloads the GeoNames list of populated places for `country` (a few MB) and keeps only names, coordinates, population, and province in `file`. Names are compared without case and diacritics, so `lomza`, `LOMZA`, and `Łomża` are the same:
+
+1. an exact name wins,
+2. otherwise a name that starts with the text (`lomz`, `bialys`, `kedzierzyn`),
+3. otherwise the most similar name, to catch typos (`Bialsytok`, `Warszwa`). Names below the `fuzzy_cutoff` similarity (0 to 1) are rejected.
+
+When several places match equally well (there are dozens of villages named `Nowa Wieś`), the largest one is used. A province after a comma narrows the search: `prognoza Nowa Wies, podlaskie`. The province may be shortened or misspelt (`podl`, `podlaskie`, `woj. podlaskie`), and regional names such as `Podlasie`, `Mazowsze`, or `Mazury` are accepted.
+
+If nothing matches, the bot replies `ERR: nie znam miejscowosci "..."` instead of guessing. `ascii_names` writes the matched name without Polish characters, like the other replies.
+
+Until the list is downloaded, or if the download fails, the Open-Meteo geocoding API is used instead. It accepts incomplete names and missing diacritics but not typos.
 
 ### ISS
 
