@@ -57,6 +57,8 @@ CONFIG = {
     "show_signal": True,
     "show_path": True,
     "path_name_max_chars": 8,
+    "nodes_file": "/var/lib/meshcore-bot/nodes.json",
+    "nodes_max": 2000,
     "command_timeout": 12.0,
     "message_queue_size": 100,
     "location": {
@@ -754,6 +756,9 @@ class MeshBot:
         self.disconnected = asyncio.Event()
         self.tasks: list[asyncio.Task[Any]] = []
         self.own_name = ""
+        self.nodes_path = Path(CONFIG.get("nodes_file") or "")
+        self.heard_nodes: dict[str, dict[str, Any]] = self._load_nodes()
+        self._nodes_dirty = False
         self.trigger_map = {
             word.casefold(): category
             for category, words in CONFIG["triggers"].items()
@@ -867,6 +872,12 @@ class MeshBot:
         except Exception:
             logger.exception("Channel info failed, path lookup off")
             return
+        self.meshcore.subscribe(
+            EventType.RX_LOG_DATA,
+            self._on_rx_log,
+            attribute_filters={"payload_type": 0x04},
+        )
+        logger.info("Node names cache: %d node(s)", len(self.heard_nodes))
         try:
             self.meshcore.auto_update_contacts = True
             await asyncio.wait_for(self.meshcore.ensure_contacts(), timeout=timeout)
@@ -876,6 +887,54 @@ class MeshBot:
             )
         except Exception:
             logger.exception("Contact list fetch failed; path shown without names")
+
+    def _load_nodes(self) -> dict[str, dict[str, Any]]:
+        if not str(self.nodes_path) or not self.nodes_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.nodes_path.read_text(encoding="utf-8"))
+            return {
+                str(key).lower(): value
+                for key, value in data.items()
+                if isinstance(value, dict) and value.get("name")
+            }
+        except Exception:
+            logger.warning("Node names cache unreadable: %s", self.nodes_path)
+            return {}
+
+    def _save_nodes(self) -> None:
+        if not self._nodes_dirty or not str(self.nodes_path):
+            return
+        self._nodes_dirty = False
+        try:
+            self.nodes_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.nodes_path.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps(self.heard_nodes, ensure_ascii=False), encoding="utf-8"
+            )
+            os.replace(temporary, self.nodes_path)
+        except Exception:
+            logger.warning("Node names cache write failed", exc_info=True)
+
+    async def _on_rx_log(self, event: Any) -> None:
+        """Remember names from adverts heard on air (also of non-contacts)."""
+        data = event.payload or {}
+        key = str(data.get("adv_key") or "").lower()
+        name = " ".join(str(data.get("adv_name") or "").split())
+        if len(key) != 64 or not name:
+            return
+        entry = {"name": name, "type": data.get("adv_type"), "seen": int(time.time())}
+        old = self.heard_nodes.get(key)
+        if old and old.get("name") == name and old.get("type") == entry["type"]:
+            if entry["seen"] - int(old.get("seen", 0)) < 3600:
+                return
+        self.heard_nodes[key] = entry
+        limit = int(CONFIG.get("nodes_max", 2000))
+        if len(self.heard_nodes) > limit:
+            oldest = sorted(self.heard_nodes, key=lambda k: self.heard_nodes[k].get("seen", 0))
+            for stale in oldest[: len(self.heard_nodes) - limit]:
+                del self.heard_nodes[stale]
+        self._nodes_dirty = True
 
     async def _discard_pending_messages(self) -> None:
         """Drop messages queued on the companion while the bot was offline.
@@ -904,6 +963,7 @@ class MeshBot:
             task.cancel()
         if self.tasks:
             await asyncio.gather(*self.tasks, return_exceptions=True)
+        self._save_nodes()
         if self.meshcore is not None:
             try:
                 await self.meshcore.disconnect()
@@ -936,6 +996,7 @@ class MeshBot:
             if result.type == EventType.ERROR:
                 raise RuntimeError(f"Watchdog error: {result.payload}")
             if CONFIG.get("show_signal") and CONFIG.get("show_path"):
+                await asyncio.to_thread(self._save_nodes)
                 try:
                     await asyncio.wait_for(
                         self.meshcore.ensure_contacts(follow=True),
@@ -995,21 +1056,30 @@ class MeshBot:
         first_word = first_word.rstrip(".,?!:;")
         return self.trigger_map.get(first_word)
 
-    def _hop_label(self, prefix: str) -> str:
-        """Return the hop hash with the matching repeater name, if known."""
+    def _known_nodes(self) -> dict[str, tuple[str, Any]]:
+        """Public key -> (name, type): heard adverts, overridden by contacts."""
+        nodes = {
+            key: (value.get("name", ""), value.get("type"))
+            for key, value in self.heard_nodes.items()
+        }
         contacts = (self.meshcore.contacts if self.meshcore else None) or {}
-        matches = [
-            contact
-            for contact in contacts.values()
-            if str(contact.get("public_key", "")).lower().startswith(prefix)
-        ]
+        for contact in contacts.values():
+            key = str(contact.get("public_key", "")).lower()
+            name = str(contact.get("adv_name") or "")
+            if key and name:
+                nodes[key] = (name, contact.get("type"))
+        return nodes
+
+    def _hop_label(self, prefix: str, nodes: dict[str, tuple[str, Any]]) -> str:
+        """Return the hop hash with the matching repeater name, if known."""
+        matches = [value for key, value in nodes.items() if key.startswith(prefix)]
         # Only repeaters and room servers relay packets; prefer them when a
         # short (1-byte) hash also matches companions.
-        relays = [c for c in matches if c.get("type") in (2, 3)]
+        relays = [value for value in matches if value[1] in (2, 3)]
         candidates = relays or matches
         if len(candidates) != 1:
             return prefix if not candidates else f"{prefix}(?)"
-        name = " ".join(str(candidates[0].get("adv_name") or "").split())
+        name = " ".join(str(candidates[0][0]).split())
         max_chars = int(CONFIG.get("path_name_max_chars", 8))
         if not name or max_chars <= 0:
             return prefix
@@ -1032,7 +1102,8 @@ class MeshBot:
             logger.debug("Path %s does not match %d hop(s)", path, path_len)
             return ""
         hops = [path[i:i + width].lower() for i in range(0, len(path), width)]
-        return "path=" + ">".join(self._hop_label(hop) for hop in hops)
+        nodes = self._known_nodes()
+        return "path=" + ">".join(self._hop_label(hop, nodes) for hop in hops)
 
     def _signal_info(self, msg: dict[str, Any]) -> str:
         path_len = msg.get("path_len")
